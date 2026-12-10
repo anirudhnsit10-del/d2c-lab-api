@@ -1,8 +1,8 @@
 """D2C Lab store API: real HTTP version of the lab console. Same data, same keys."""
-import csv, io, json, os
+import csv, gzip, io, json, os, datetime as dt
 from pathlib import Path
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, Response, FileResponse, HTMLResponse
+from starlette.responses import JSONResponse, Response, FileResponse, HTMLResponse, StreamingResponse
 from starlette.routing import Route
 
 D = Path(__file__).parent / "data"
@@ -41,6 +41,48 @@ def out(request, body, rows=None):
     if request.query_params.get("format") == "csv":
         return Response(as_csv(rows if rows is not None else (body if isinstance(body, list) else [])), media_type="text/csv")
     return JSONResponse(body)
+
+def day(v, dflt):
+    v = v or dflt
+    try:
+        x = dt.date.fromisoformat(v); assert dt.date(2026, 1, 1) <= x <= dt.date(2026, 11, 30); return x
+    except Exception:
+        raise ValueError(f"Bad date '{v}'. Use YYYY-MM-DD between 2026-01-01 and 2026-11-30.")
+
+def order_rows(s, lo, hi):
+    for m in range(lo.month, hi.month + 1):
+        with gzip.open(D / f"{s}-orders-2026-{m:02d}.csv.gz", "rt", newline="") as f:
+            r = csv.reader(f); head = next(r)
+            for row in r:
+                if lo.isoformat() <= row[1] <= hi.isoformat():
+                    yield head, row
+
+def orders(s, q):
+    lo, hi = day(q.get("from"), "2026-01-01"), day(q.get("to"), "2026-11-30")
+    if lo > hi:
+        raise ValueError("from is after to.")
+    if q.get("format") == "csv":
+        def gen():
+            first = True
+            for head, row in order_rows(s, lo, hi):
+                if first:
+                    yield ",".join(head) + "\n"; first = False
+                yield ",".join(row) + "\n"
+        name = f"{BRANDS[s].replace(' ', '-')}-orders-{lo}-to-{hi}.csv"
+        return StreamingResponse(gen(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    try:
+        limit = int(q.get("limit", 500)); offset = int(q.get("offset", 0)); assert 1 <= limit <= 5000 and offset >= 0
+    except Exception:
+        raise ValueError("limit must be 1 to 5000 and offset 0 or more.")
+    rows, total = [], 0
+    for head, row in order_rows(s, lo, hi):
+        if offset <= total < offset + limit:
+            rows.append({k: (int(v) if k in ("qty", "list_price", "discount_pct", "order_value", "city_tier") else (v or None)) for k, v in zip(head, row)})
+        total += 1
+    nxt = offset + limit if offset + limit < total else None
+    return JSONResponse({"from": str(lo), "to": str(hi), "total_orders": total, "offset": offset, "limit": limit, "next_offset": nxt,
+                         "notes": DATA[s].get("notes", []) + ["One row = one order. Add format=csv to get every order in the range as one file."],
+                         "orders": rows})
 
 def summary(d, q):
     parts = [x.strip() for x in q.get("group_by", "").split(",") if x.strip()]
@@ -90,6 +132,12 @@ OPENAPI = {
         "/api/{brand}/data-sources": op("Where each piece of data lives", "Start here. Lists what is in this API, what is only in the Excel files, and known gaps in the data."),
         "/api/{brand}/company": op("Company profile", "Who the brand is: category, city, channels."),
         "/api/{brand}/skus": op("Products and prices", "One row per product: code (sku_id), name, category, list price and price history.", [FMT]),
+        "/api/{brand}/orders": op("Orders, one row per order", "Every order in the date range: order_id, order_date, sku_id, qty, list_price, discount_pct, order_value, utm_source (last click; empty if not recorded), payment_mode, status, city_tier, customer_type. format=csv returns every order in the range as one file; JSON returns pages (limit, offset).", [
+            {"name": "from", "in": "query", "required": False, "schema": {"type": "string", "default": "2026-10-01"}, "description": "First day, YYYY-MM-DD"},
+            {"name": "to", "in": "query", "required": False, "schema": {"type": "string", "default": "2026-10-31"}, "description": "Last day, YYYY-MM-DD"},
+            {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer", "default": 500}, "description": "JSON only: orders per page, up to 5000"},
+            {"name": "offset", "in": "query", "required": False, "schema": {"type": "integer", "default": 0}, "description": "JSON only: where the page starts"},
+            FMT]),
         "/api/{brand}/orders/summary": op("Order totals", "Orders grouped by the columns you choose. One row = a group of orders, not one order. order_value counts every status: only status = delivered is money kept.", [
             {"name": "group_by", "in": "query", "required": True, "schema": {"type": "string", "default": "sku,utm_source,status,payment_mode,month"}, "description": "Comma-separated: sku, category, month, utm_source, status, payment_mode"},
             {"name": "from", "in": "query", "required": False, "schema": {"type": "string", "default": "2026-01"}, "description": "First month, YYYY-MM"},
@@ -116,6 +164,7 @@ async def home(request):
         "name": "D2C Lab store API", "brands": BRANDS,
         "auth": "Every /api request needs the header Authorization: Bearer <your key>",
         "endpoints": ["GET /api/{brand}/data-sources", "GET /api/{brand}/company", "GET /api/{brand}/skus",
+                      "GET /api/{brand}/orders?from=2026-10-01&to=2026-10-31&format=csv  (one row per order)",
                       "GET /api/{brand}/orders/summary?group_by=sku,utm_source,status,payment_mode,month&from=2026-01&to=2026-11",
                       "GET /api/{brand}/files/{google-ads-export.xlsx|meta-ads-export.xlsx|finance-pack.xlsx}"],
         "tip": "Add &format=csv (or ?format=csv) to get a table as CSV.", "docs": "/docs (try every request in the browser)"})
@@ -142,6 +191,11 @@ async def endpoint(request):
         rows = [{"sku_id": x["sku_id"], "name": x["name"], "category": x["category"], "list_price": x["list_price"],
                  "price_history": " -> ".join(f"{h['from']}: {h['list_price']}" for h in x["price_history"])} for x in d["skus"]]
         return out(request, rows)
+    if what == "orders":
+        try:
+            return orders(s, request.query_params)
+        except ValueError as e:
+            return err(400, "bad_request", str(e))
     if what == "orders/summary":
         try:
             body = summary(d, request.query_params)
