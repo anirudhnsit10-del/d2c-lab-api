@@ -176,12 +176,8 @@ async def health(request):
 # ---- Brewnest's partner systems: each is a different company with its own key.
 SYSTEMS = {
     "courier": dict(name="Rapidroute Express (courier partner)", key="rr_live_8KqT2vXp", file="d-shipments", date="order_date",
-                    one_row="One Brewnest order we picked up: did it reach the customer, or come back (RTO)? For COD, the cash we collected and when we paid it to Brewnest.",
+                    one_row="One Brewnest order we picked up: was it delivered, refused at the door and sent back (RTO), or delivered and later returned by the customer? For COD, the cash we collected and when we paid it to Brewnest.",
                     path="shipments"),
-    "payments": dict(name="Kashflow Pay (payment gateway)", key="kp_live_5MnW9cRz", file="d-refunds", date="order_date",
-                     one_row="One refund paid back to a Brewnest customer.", path="refunds"),
-    "purchasing": dict(name="Brewnest Purchasing (ERP)", key="erp_live_3HdL7sQb", file="d-purchase-orders", date="po_date",
-                       one_row="One purchase order to a vendor, with the unit cost Brewnest pays.", path="purchase-orders"),
 }
 SYS_CACHE = {}
 
@@ -195,7 +191,7 @@ async def system(request):
     sysname, what = request.path_params["system"], request.path_params["what"]
     cfg = SYSTEMS.get(sysname)
     if not cfg:
-        return err(404, "not_found", "Unknown system. Try /courier, /payments or /purchasing.")
+        return err(404, "not_found", "Unknown system. Try /courier.")
     h = request.headers.get("authorization", "")
     if not h:
         return err(401, "unauthorized", f"{cfg['name']}: missing API key. Send header: Authorization: Bearer <key>")
