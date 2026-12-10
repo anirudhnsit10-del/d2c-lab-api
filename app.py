@@ -2,7 +2,7 @@
 import csv, io, json, os
 from pathlib import Path
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, Response, FileResponse
+from starlette.responses import JSONResponse, Response, FileResponse, HTMLResponse
 from starlette.routing import Route
 
 D = Path(__file__).parent / "data"
@@ -73,6 +73,44 @@ def summary(d, q):
             "notes": d.get("notes", []) + ["order_value counts every status. Use status to separate delivered from rto, returned, cancelled and in_transit."],
             "rows": rows}
 
+
+BRAND = {"name": "brand", "in": "path", "required": True, "schema": {"type": "string", "enum": ["a", "b", "c"]}, "description": "a = Kosha Naturals, b = Tiffin Tales, c = Stride Lab"}
+FMT = {"name": "format", "in": "query", "required": False, "schema": {"type": "string", "enum": ["json", "csv"]}, "description": "csv returns a table you can save and attach to Claude"}
+ERR = {"401": {"description": "Missing or invalid API key"}, "403": {"description": "Your key is for a different brand"}}
+def op(summary, desc, params=None, ok="OK"):
+    return {"get": {"summary": summary, "description": desc, "parameters": [BRAND] + (params or []), "security": [{"bearer": []}],
+                    "responses": {"200": {"description": ok}, **ERR}}}
+OPENAPI = {
+    "openapi": "3.0.3",
+    "info": {"title": "D2C Lab store API", "version": "1.0",
+             "description": "The store system of three fictional D2C brands. Every request needs your API key: click **Authorize** and paste it (without the word Bearer). Data: January to November 2026."},
+    "servers": [{"url": "/"}],
+    "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}},
+    "paths": {
+        "/api/{brand}/data-sources": op("Where each piece of data lives", "Start here. Lists what is in this API, what is only in the Excel files, and known gaps in the data."),
+        "/api/{brand}/company": op("Company profile", "Who the brand is: category, city, channels."),
+        "/api/{brand}/skus": op("Products and prices", "One row per product: code (sku_id), name, category, list price and price history.", [FMT]),
+        "/api/{brand}/orders/summary": op("Order totals", "Orders grouped by the columns you choose. One row = a group of orders, not one order. order_value counts every status: only status = delivered is money kept.", [
+            {"name": "group_by", "in": "query", "required": True, "schema": {"type": "string", "default": "sku,utm_source,status,payment_mode,month"}, "description": "Comma-separated: sku, category, month, utm_source, status, payment_mode"},
+            {"name": "from", "in": "query", "required": False, "schema": {"type": "string", "default": "2026-01"}, "description": "First month, YYYY-MM"},
+            {"name": "to", "in": "query", "required": False, "schema": {"type": "string", "default": "2026-11"}, "description": "Last month, YYYY-MM"},
+            FMT]),
+        "/api/{brand}/files/{name}": {"get": {"summary": "Download an Excel file", "description": "Ad platform exports and the finance pack. Same files your mentor shared.",
+            "parameters": [BRAND, {"name": "name", "in": "path", "required": True, "schema": {"type": "string", "enum": sorted(FILES)}}],
+            "security": [{"bearer": []}], "responses": {"200": {"description": "The .xlsx file"}, **ERR}}},
+    },
+}
+DOCS_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>D2C Lab store API</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"></head>
+<body><div id="ui"></div><script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script>SwaggerUIBundle({url:"/openapi.json",dom_id:"#ui",persistAuthorization:true,tryItOutEnabled:true});</script></body></html>"""
+
+async def openapi(request):
+    return JSONResponse(OPENAPI)
+
+async def docs(request):
+    return HTMLResponse(DOCS_HTML)
+
 async def home(request):
     return JSONResponse({
         "name": "D2C Lab store API", "brands": BRANDS,
@@ -80,7 +118,7 @@ async def home(request):
         "endpoints": ["GET /api/{brand}/data-sources", "GET /api/{brand}/company", "GET /api/{brand}/skus",
                       "GET /api/{brand}/orders/summary?group_by=sku,utm_source,status,payment_mode,month&from=2026-01&to=2026-11",
                       "GET /api/{brand}/files/{google-ads-export.xlsx|meta-ads-export.xlsx|finance-pack.xlsx}"],
-        "tip": "Add &format=csv (or ?format=csv) to get a table as CSV."})
+        "tip": "Add &format=csv (or ?format=csv) to get a table as CSV.", "docs": "/docs (try every request in the browser)"})
 
 async def health(request):
     return JSONResponse({"ok": True})
@@ -117,4 +155,4 @@ async def endpoint(request):
         return FileResponse(D / f"{s}-{name}", filename=f"{BRANDS[s].replace(' ', '-')}-{name}")
     return err(404, "not_found", "Unknown endpoint. GET / lists them.")
 
-app = Starlette(routes=[Route("/", home), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint)])
+app = Starlette(routes=[Route("/", home), Route("/docs", docs), Route("/openapi.json", openapi), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint)])
