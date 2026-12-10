@@ -6,8 +6,8 @@ from starlette.responses import JSONResponse, Response, FileResponse, HTMLRespon
 from starlette.routing import Route
 
 D = Path(__file__).parent / "data"
-BRANDS = {"a": "Kosha Naturals", "b": "Tiffin Tales", "c": "Stride Lab", "d": "Brewnest", "e": "Loomkari"}
-KEYS = {"sk_live_A_k7Q2mX9fR4": "a", "sk_live_B_p3Lw8Zt6Hn": "b", "sk_live_C_v9Ys2Dq5Jb": "c", "sk_live_D_r8Tq4Vn2Lw": "d", "sk_live_E_m5Kz7Hp3Xc": "e"}
+BRANDS = {"a": "Kosha Naturals", "b": "Tiffin Tales", "c": "Stride Lab"}
+KEYS = {"sk_live_A_k7Q2mX9fR4": "a", "sk_live_B_p3Lw8Zt6Hn": "b", "sk_live_C_v9Ys2Dq5Jb": "c"}
 DATA = {s: json.load(open(D / f"{s}.json")) for s in "abc"}
 GROUPS = ["sku", "category", "month", "utm_source", "status", "payment_mode"]
 FILES = {"google-ads-export.xlsx", "meta-ads-export.xlsx", "finance-pack.xlsx"}
@@ -17,7 +17,7 @@ def err(code, kind, msg):
 
 def auth(request, s):
     if s not in BRANDS:
-        return err(404, "not_found", "Unknown brand. Use a, b, c, d or e.")
+        return err(404, "not_found", "Unknown brand. Use a, b or c.")
     h = request.headers.get("authorization", "")
     if not h:
         return err(401, "unauthorized", "Missing API key. Send header: Authorization: Bearer <key>")
@@ -167,69 +167,79 @@ async def home(request):
                       "GET /api/{brand}/orders?from=2026-10-01&to=2026-10-31&format=csv  (one row per order)",
                       "GET /api/{brand}/orders/summary?group_by=sku,utm_source,status,payment_mode,month&from=2026-01&to=2026-11",
                       "GET /api/{brand}/files/{google-ads-export.xlsx|meta-ads-export.xlsx|finance-pack.xlsx}",
-                      "Brands d, e: GET /api/{brand}/courier/shipments, /payments/refunds, /payments/cod-remittances, /procurement/purchase-orders"],
+                      "Brewnest partner systems: GET /systems"],
         "tip": "Add &format=csv (or ?format=csv) to get a table as CSV.", "docs": "/docs (try every request in the browser)"})
 
 async def health(request):
     return JSONResponse({"ok": True})
 
-OPS = {  # path -> (file, what one row is, date column)
-    "courier/shipments": ("shipments", "One parcel: what happened to it after it left the warehouse.", "booked_on"),
-    "payments/refunds": ("refunds", "One refund paid back to a customer.", "order_date"),
-    "payments/cod-remittances": ("cod-remittances", "Cash the courier collected on delivery and paid to us.", "order_date"),
-    "procurement/purchase-orders": ("purchase-orders", "One purchase order to a vendor, with the unit cost we pay.", "po_date"),
+# ---- Brewnest's partner systems: each is a different company with its own key.
+SYSTEMS = {
+    "courier": dict(name="Rapidroute Express (courier partner)", key="rr_live_8KqT2vXp", file="d-shipments", date="order_date",
+                    one_row="One Brewnest order we picked up: did it reach the customer, or come back (RTO)? For COD, the cash we collected and when we paid it to Brewnest.",
+                    path="shipments"),
+    "payments": dict(name="Kashflow Pay (payment gateway)", key="kp_live_5MnW9cRz", file="d-refunds", date="order_date",
+                     one_row="One refund paid back to a Brewnest customer.", path="refunds"),
+    "purchasing": dict(name="Brewnest Purchasing (ERP)", key="erp_live_3HdL7sQb", file="d-purchase-orders", date="po_date",
+                       one_row="One purchase order to a vendor, with the unit cost Brewnest pays.", path="purchase-orders"),
 }
-OPS_CACHE = {}
+SYS_CACHE = {}
 
-def ops_rows(s, name):
-    k = (s, name)
-    if k not in OPS_CACHE:
-        with gzip.open(D / f"{s}-{name}.csv.gz", "rt", newline="") as f:
-            r = list(csv.reader(f)); OPS_CACHE[k] = (r[0], r[1:])
-    return OPS_CACHE[k]
+def sys_rows(f):
+    if f not in SYS_CACHE:
+        with gzip.open(D / f"{f}.csv.gz", "rt", newline="") as fh:
+            r = list(csv.reader(fh)); SYS_CACHE[f] = (r[0], r[1:])
+    return SYS_CACHE[f]
 
-def ops(request, s, what):
-    if what == "company":
-        return JSONResponse(json.load(open(D / f"{s}-company.json")) | {"note": "Fictional company for the Altera AI + Product Management course."})
-    if what == "data-sources":
-        return JSONResponse({"systems": {
-            "courier": {"what": "Delivery partners' tracking: was each parcel delivered, or refused and sent back?", "get_it": f"GET /api/{s}/courier/shipments?from=2026-10-01&to=2026-10-31&format=csv"},
-            "payments": {"what": "Payment gateway: refunds paid, and cash collected on COD deliveries.", "get_it": [f"GET /api/{s}/payments/refunds?from=2026-10-01&to=2026-10-31&format=csv", f"GET /api/{s}/payments/cod-remittances?from=2026-10-01&to=2026-10-31&format=csv"]},
-            "procurement": {"what": "Purchase orders to vendors, with the unit cost we pay.", "get_it": f"GET /api/{s}/procurement/purchase-orders?format=csv"}},
-            "dates": "from/to filter on the order date (booked_on for shipments, po_date for purchase orders). YYYY-MM-DD."})
-    if what not in OPS:
-        return err(404, "not_found", "Unknown endpoint. Try /data-sources.")
-    name, desc, dcol = OPS[what]
-    head, rows = ops_rows(s, name)
-    q = request.query_params; i = head.index(dcol)
-    lo, hi = q.get("from", "0000"), q.get("to", "9999")
+async def system(request):
+    sysname, what = request.path_params["system"], request.path_params["what"]
+    cfg = SYSTEMS.get(sysname)
+    if not cfg:
+        return err(404, "not_found", "Unknown system. Try /courier, /payments or /purchasing.")
+    h = request.headers.get("authorization", "")
+    if not h:
+        return err(401, "unauthorized", f"{cfg['name']}: missing API key. Send header: Authorization: Bearer <key>")
+    key = h[7:].strip() if h.lower().startswith("bearer ") else ""
+    owner = next((k for k, v in SYSTEMS.items() if v["key"] == key), None)
+    if owner is None:
+        return err(401, "unauthorized", f"{cfg['name']}: invalid API key")
+    if owner != sysname:
+        return err(403, "forbidden", f"This key belongs to {SYSTEMS[owner]['name']}. It can't read {cfg['name']} data.")
+    if what != "v1/" + cfg["path"]:
+        return err(404, "not_found", f"{cfg['name']} has one endpoint: GET /{sysname}/v1/{cfg['path']}")
+    head, rows = sys_rows(cfg["file"])
+    q = request.query_params; i = head.index(cfg["date"])
     for v in (q.get("from"), q.get("to")):
         if v:
             try: dt.date.fromisoformat(v)
             except Exception: return err(400, "bad_request", f"Bad date '{v}'. Use YYYY-MM-DD.")
+    lo, hi = q.get("from", "0000"), q.get("to", "9999")
     sel = [r for r in rows if lo <= r[i] <= hi]
     for col in ("order_id", "sku"):
         if q.get(col) and col in head:
             j = head.index(col); sel = [r for r in sel if r[j] == q.get(col)]
     if q.get("format") == "csv":
         buf = io.StringIO(); w = csv.writer(buf); w.writerow(head); w.writerows(sel)
-        return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{BRANDS[s]}-{name}.csv"'})
+        return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="brewnest-{cfg["path"]}.csv"'})
     try:
         limit = int(q.get("limit", 100)); offset = int(q.get("offset", 0)); assert 1 <= limit <= 5000 and offset >= 0
     except Exception:
         return err(400, "bad_request", "limit must be 1 to 5000 and offset 0 or more.")
-    return JSONResponse({"one_row_is": desc, "total": len(sel), "offset": offset, "limit": limit,
+    return JSONResponse({"system": cfg["name"], "one_row_is": cfg["one_row"], "total": len(sel), "offset": offset, "limit": limit,
                          "next_offset": offset + limit if offset + limit < len(sel) else None,
                          "rows": [dict(zip(head, r)) for r in sel[offset:offset + limit]],
-                         "tip": "Add format=csv to get every row as one file."})
+                         "tip": "Filter with from/to (YYYY-MM-DD), order_id or sku. Add format=csv to get every row as one file."})
+
+async def systems_home(request):
+    return JSONResponse({"systems": {k: {"who": v["name"], "endpoint": f"GET /{k}/v1/{v['path']}?from=2026-10-01&to=2026-10-31&format=csv",
+                                         "one_row_is": v["one_row"]} for k, v in SYSTEMS.items()},
+                         "auth": "Each system has its own key: Authorization: Bearer <key>"})
 
 async def endpoint(request):
     s, what = request.path_params["brand"], request.path_params["what"]
     bad = auth(request, s)
     if bad:
         return bad
-    if s in ("d", "e"):
-        return ops(request, s, what)
     d = DATA[s]
     if what == "data-sources":
         src = json.loads(json.dumps(d["sources"]))
@@ -262,4 +272,4 @@ async def endpoint(request):
         return FileResponse(D / f"{s}-{name}", filename=f"{BRANDS[s].replace(' ', '-')}-{name}")
     return err(404, "not_found", "Unknown endpoint. GET / lists them.")
 
-app = Starlette(routes=[Route("/", home), Route("/docs", docs), Route("/openapi.json", openapi), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint)])
+app = Starlette(routes=[Route("/", home), Route("/docs", docs), Route("/openapi.json", openapi), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint), Route("/systems", systems_home), Route("/{system}/{what:path}", system)])
