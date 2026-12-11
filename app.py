@@ -229,7 +229,66 @@ async def system(request):
 async def systems_home(request):
     return JSONResponse({"systems": {k: {"who": v["name"], "endpoint": f"GET /{k}/v1/{v['path']}?from=2026-10-01&to=2026-10-31&format=csv",
                                          "one_row_is": v["one_row"]} for k, v in SYSTEMS.items()},
-                         "auth": "Each system has its own key: Authorization: Bearer <key>"})
+                         "auth": "Each system has its own key: Authorization: Bearer <key>",
+                         "courier_docs": "/courier/docs (get a token, then try the request in the browser)",
+                         "courier_token": "POST /courier/v1/token with client_id and client_secret"})
+
+
+# ---- Courier: token endpoint + its own Swagger page
+COURIER_CLIENT = {"client_id": "brewnest", "client_secret": "rr_secret_K7m2Qp9X"}
+
+async def courier_token(request):
+    cid = sec = None
+    ctype = request.headers.get("content-type", "")
+    try:
+        if "json" in ctype:
+            b = await request.json(); cid, sec = b.get("client_id"), b.get("client_secret")
+        else:
+            f = await request.form(); cid, sec = f.get("client_id"), f.get("client_secret")
+    except Exception:
+        pass
+    h = request.headers.get("authorization", "")
+    if (not cid) and h.lower().startswith("basic "):
+        import base64
+        try: cid, sec = base64.b64decode(h[6:]).decode().split(":", 1)
+        except Exception: pass
+    if not cid or not sec:
+        return err(400, "bad_request", "Send client_id and client_secret (form fields or JSON).")
+    if cid != COURIER_CLIENT["client_id"] or sec != COURIER_CLIENT["client_secret"]:
+        return err(401, "invalid_client", "Rapidroute Express: wrong client_id or client_secret")
+    return JSONResponse({"access_token": SYSTEMS["courier"]["key"], "token_type": "Bearer", "expires_in": 86400,
+                         "how_to_use": "Send header  Authorization: Bearer <access_token>  on every request"})
+
+COURIER_OPENAPI = {
+    "openapi": "3.0.3",
+    "info": {"title": "Rapidroute Express: shipments API", "version": "1.0",
+             "description": "The courier partner's system. Step 1: POST /courier/v1/token with your client_id and client_secret to get an access token. Step 2: click **Authorize**, paste the token, and call GET /courier/v1/shipments."},
+    "servers": [{"url": "/"}],
+    "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}},
+    "paths": {
+        "/courier/v1/token": {"post": {"summary": "Step 1: get an access token",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["client_id", "client_secret"],
+                "properties": {"client_id": {"type": "string", "example": "brewnest"}, "client_secret": {"type": "string", "example": "your secret"}}}}}},
+            "responses": {"200": {"description": "access_token to use as Bearer"}, "401": {"description": "Wrong client_id or client_secret"}}}},
+        "/courier/v1/shipments": {"get": {"summary": "Step 2: shipments, one row per order we picked up",
+            "description": SYSTEMS["courier"]["one_row"], "security": [{"bearer": []}],
+            "parameters": [
+                {"name": "from", "in": "query", "schema": {"type": "string", "default": "2026-10-01"}, "description": "First order date, YYYY-MM-DD"},
+                {"name": "to", "in": "query", "schema": {"type": "string", "default": "2026-10-31"}, "description": "Last order date, YYYY-MM-DD"},
+                {"name": "order_id", "in": "query", "schema": {"type": "string"}, "description": "One order, e.g. D0107559"},
+                {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["json", "csv"], "default": "csv"}, "description": "csv = every row as one file to save and give to Claude"},
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100}, "description": "JSON only"},
+                {"name": "offset", "in": "query", "schema": {"type": "integer", "default": 0}, "description": "JSON only"}],
+            "responses": {"200": {"description": "Shipments"}, "401": {"description": "Missing or invalid token"}}}},
+    },
+}
+COURIER_DOCS_HTML = DOCS_HTML.replace("/openapi.json", "/courier/openapi.json").replace("D2C Lab store API", "Rapidroute Express API")
+
+async def courier_openapi(request):
+    return JSONResponse(COURIER_OPENAPI)
+
+async def courier_docs(request):
+    return HTMLResponse(COURIER_DOCS_HTML)
 
 async def endpoint(request):
     s, what = request.path_params["brand"], request.path_params["what"]
@@ -268,4 +327,4 @@ async def endpoint(request):
         return FileResponse(D / f"{s}-{name}", filename=f"{BRANDS[s].replace(' ', '-')}-{name}")
     return err(404, "not_found", "Unknown endpoint. GET / lists them.")
 
-app = Starlette(routes=[Route("/", home), Route("/docs", docs), Route("/openapi.json", openapi), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint), Route("/systems", systems_home), Route("/{system}/{what:path}", system)])
+app = Starlette(routes=[Route("/", home), Route("/docs", docs), Route("/openapi.json", openapi), Route("/health", health), Route("/api/{brand}/{what:path}", endpoint), Route("/systems", systems_home), Route("/courier/v1/token", courier_token, methods=["POST"]), Route("/courier/docs", courier_docs), Route("/courier/openapi.json", courier_openapi), Route("/{system}/{what:path}", system)])
