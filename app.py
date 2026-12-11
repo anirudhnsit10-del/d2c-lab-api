@@ -195,7 +195,9 @@ async def system(request):
     h = request.headers.get("authorization", "")
     if not h:
         return err(401, "unauthorized", f"{cfg['name']}: missing API key. Send header: Authorization: Bearer <key>")
-    key = h[7:].strip() if h.lower().startswith("bearer ") else ""
+    key = h[7:].strip() if h.lower().startswith("bearer ") else h.strip()
+    if key.lower() == "brewnest123":  # simple key read out in class
+        key = SYSTEMS["courier"]["key"]
     owner = next((k for k, v in SYSTEMS.items() if v["key"] == key), None)
     if owner is None:
         return err(401, "unauthorized", f"{cfg['name']}: invalid API key")
